@@ -1,73 +1,24 @@
-# TEA-of-GDHC-using-DL
+# TEA of geothermal district energy using deep learning
 
-Overview
-This project implements a Physically Informed Neural Network (PINN) to model and analyze Geothermal District Heating and Cooling (GDHC) systems. By integrating physical laws into a deep learning framework, the model predicts electricity and heat outputs based on operational parameters with enhanced accuracy. The project also performs comprehensive calculations of the Levelized Cost of Electricity (LCOE), Levelized Cost of Heat (LCOH), and conducts a Life Cycle Analysis (LCA), culminating in a detailed Techno-Economic Assessment (TEA) of GDHC systems.
+This research branch contains two synthetic experiments on combined heat and power. It demonstrates how to check annual energy accounting and constrain the outputs of a neural network using a thermal availability bound. The examples use a single liquid stream divided between parallel heat and electricity branches. They do not simulate a reservoir, an actual power cycle or a cooling plant.
 
-Features
-Extended Datasets: Synthetic and real-world data covering various operational scenarios, economic factors, and environmental impacts.
-Physically Informed Neural Network: A deep learning model that incorporates physical constraints to improve predictive performance.
-Techno-Economic Calculations: Detailed computations of LCOE, LCOH, Net Present Value (NPV), Internal Rate of Return (IRR), and payback period.
-Life Cycle Analysis: Assessment of greenhouse gas emissions associated with materials and processes in GDHC systems.
-Visualization Tools: Comprehensive plots and graphs for model evaluation and analysis results.
-Getting Started
-Prerequisites
-Python 3.7 or higher
-Required Python libraries:
-numpy
-pandas
-tensorflow
-scikit-learn
-matplotlib
-seaborn
-numpy-financial
+## Quick check
 
-Installation
-Clone the repository:
-git clone https://github.com/SamJWHu/TEA-of-GDHC-using-DL.git
-cd TEA-of-GDHC-using-DL
-Install dependencies:
-pip install -r requirements.txt
+Use Python 3.10 or later from the repository root. This command needs only the standard library.
 
+```sh
+python -B -m unittest -v test_gd_hc_checks
+```
 
-Usage
-Data Preparation:
+- [Annual energy, costs and emissions example](TEA-LCA-LCOE-NPV-GHG-of-GDHC-using-DL.py) uses illustrative annual output from synthetic labels, an explicit auxiliary load and a shared cost allocation.
+- [Two-scenario example](Electricity-Heat-Scenarios-of-GDHC-using-DL.py) evaluates decoded predictions on held-out calendar blocks.
+- [Shared checks](gd_hc_checks.py) reject impossible raw values and malformed hourly series. The decoder takes dimensionless logits. Historical weights and raw kW predictions are incompatible with the new network targets.
+- [Methods and reproduction](RESEARCH_NOTES.md) explains the assumptions, required packages, units and limits. [Tests](test_gd_hc_checks.py) exercise the constraints independently of TensorFlow.
 
-Load and preprocess the extended datasets located in the data/ directory.
-Datasets include:
-operational_data_extended.csv
-economic_data_extended.csv
-environmental_data_extended.csv
-Model Training:
+## Interpretation
 
-Run the training scripts in the src/ directory.
-The model uses early stopping and model checkpointing to prevent overfitting.
-Model Evaluation:
+The historical two-year calculation inflated both full-cost ratios by 4.38 for that specific input series. Reproducing that diagnostic holds all other assumptions fixed. The revised experiment also changes the synthetic generator, delivery boundary, allocation and discounting, so the two types of results must be kept separate.
 
-Evaluate the model's performance on the test set.
-Generate predictions and compare them with true values.
-Analysis:
+Passing a physical upper bound does not establish forecast accuracy. The scripts do not use the predictions to price energy. Their results cannot establish feasibility, financing eligibility or avoided emissions for a real project. No trained model or measured plant data is distributed here.
 
-Perform techno-economic calculations using the provided scripts.
-Conduct life cycle analysis to assess environmental impacts.
-Visualization:
-
-Generate plots for training/validation loss, predicted vs. true outputs, residuals, and more.
-Visualization scripts are available in the src/ directory.
-Project Structure
-data/: Contains operational, economic, and environmental datasets.
-src/: Python scripts and notebooks for model training, evaluation, and analysis.
-plots/: Generated figures and visualizations.
-README.md: Project description and instructions.
-requirements.txt: List of required Python packages.
-Key Results
-Model Accuracy: The PINN model accurately predicts GDHC system outputs across various operational scenarios.
-Economic Insights: Calculated LCOE and LCOH values demonstrate the financial viability of GDHC systems, especially with renewable energy incentives.
-Environmental Impact: LCA results show reduced greenhouse gas emissions compared to conventional energy sources.
-Contributing
-Contributions are welcome! Please open an issue or submit a pull request for any enhancements or bug fixes.
-
-License
-This project is licensed under the MIT License.
-
-Contact
-For questions or collaboration opportunities, don't hesitate to get in touch with Sam Jiun-Wei Hu.
+See [LICENSE](LICENSE) for licensing terms.

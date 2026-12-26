@@ -18,6 +18,12 @@ from scipy import integrate
 import numpy as np
 import pandas as pd
 
+import gd_hc_checks as checks
+
+# New research run. Never overwrite historical CSV files or legacy weights.
+tf.keras.utils.set_random_seed(42)
+np.random.seed(42)
+
 # Time array for two years
 time = np.arange(0, 17520)  # 2 years of hourly data
 
@@ -27,15 +33,11 @@ scenarios = [
         'Flow Rate (kg/s)': lambda t: 50 + 5 * np.sin(2 * np.pi * t / 8760),  # Seasonal variation
         'Inlet Temp (°C)': lambda t: 140 + 10 * np.cos(2 * np.pi * t / 8760),
         'Outlet Temp (°C)': lambda t: 70 + 5 * np.sin(4 * np.pi * t / 8760),
-        'Electricity Output (kW)': lambda t: 5000 + 200 * np.sin(2 * np.pi * t / 8760),
-        'Heat Output (kW)': lambda t: 3500 + 150 * np.cos(2 * np.pi * t / 8760)
     },
     {
         'Flow Rate (kg/s)': lambda t: 55 + 5 * np.sin(2 * np.pi * t / 8760 + np.pi / 4),
         'Inlet Temp (°C)': lambda t: 145 + 8 * np.cos(2 * np.pi * t / 8760 + np.pi / 4),
         'Outlet Temp (°C)': lambda t: 75 + 5 * np.sin(4 * np.pi * t / 8760 + np.pi / 4),
-        'Electricity Output (kW)': lambda t: 5200 + 180 * np.sin(2 * np.pi * t / 8760 + np.pi / 4),
-        'Heat Output (kW)': lambda t: 3600 + 130 * np.cos(2 * np.pi * t / 8760 + np.pi / 4)
     },
 ]
 
@@ -49,6 +51,10 @@ for idx, scenario in enumerate(scenarios):
     for key, func in scenario.items():
         if key != 'Time (hours)':
             scenario_data[key] = func(time) + np.random.normal(0, 5, size=time.shape)
+    # Both scenarios use bounded, illustrative parallel CHP targets.
+    pairs = [checks.synthetic_pair(i, m, hot, cold, idx)
+             for i, (m, hot, cold) in enumerate(scenario_data[list(checks.INPUTS)].values)]
+    scenario_data[list(checks.OUTPUTS)] = pairs
     scenario_data['Scenario'] = idx + 1
     operational_data_list.append(scenario_data)
 
@@ -57,38 +63,24 @@ operational_data_extended = pd.concat(operational_data_list, ignore_index=True)
 
 
 # Save to CSV
-operational_data_extended.to_csv('operational_data_extended.csv', index=False)
+operational_data_extended.to_csv('parallel_S_operational_data_extended.csv', index=False)
 
 
 # Load the extended operational data
-operational_data = pd.read_csv('operational_data_extended.csv')
+operational_data = pd.read_csv('parallel_S_operational_data_extended.csv')
 
 
-
-from sklearn.model_selection import train_test_split
 
 # Features and targets
 features = operational_data[['Flow Rate (kg/s)', 'Inlet Temp (°C)', 'Outlet Temp (°C)', 'Scenario']]
 targets = operational_data[['Electricity Output (kW)', 'Heat Output (kW)']]
 time = operational_data['Time (hours)']
 
-# First, split off the test set (15%)
-X_temp, X_test, y_temp, y_test, time_temp, time_test = train_test_split(
-    features, targets, time,
-    test_size=0.15,
-    random_state=42,
-    stratify=operational_data['Scenario']
-)
-
-# Then split the remaining data into training and validation sets (85% * 17.65% ≈ 15% validation)
-X_train, X_val, y_train, y_val, time_train, time_val = train_test_split(
-    X_temp, y_temp, time_temp,
-    test_size=0.1765,
-    random_state=42,
-    stratify=X_temp['Scenario']
-)
-
-
+# Keep all observations at the same calendar hour in a single split.
+idx_train, idx_val, idx_test = checks.seasonal_folds(time)
+X_train, y_train, time_train = features.iloc[idx_train], targets.iloc[idx_train], time.iloc[idx_train]
+X_val, y_val, time_val = features.iloc[idx_val], targets.iloc[idx_val], time.iloc[idx_val]
+X_test, y_test, time_test = features.iloc[idx_test], targets.iloc[idx_test], time.iloc[idx_test]
 
 # After splitting the data
 
@@ -115,13 +107,13 @@ target_scaler = MinMaxScaler()
 
 # Fit the scalers on training data
 X_train_scaled = feature_scaler.fit_transform(X_train)
-y_train_scaled = target_scaler.fit_transform(y_train)
+y_train_scaled = target_scaler.fit_transform(checks.training_pairs(X_train, y_train))
 
 # Transform validation and test data
 X_val_scaled = feature_scaler.transform(X_val)
-y_val_scaled = target_scaler.transform(y_val)
+y_val_scaled = target_scaler.transform(checks.training_pairs(X_val, y_val))
 X_test_scaled = feature_scaler.transform(X_test)
-y_test_scaled = target_scaler.transform(y_test)
+y_test_scaled = target_scaler.transform(checks.training_pairs(X_test, y_test))
 
 # Convert to float32
 X_train_scaled = X_train_scaled.astype('float32')
@@ -155,11 +147,10 @@ pinn_model.compile(optimizer=optimizer, loss='mse')
 
 
 
-from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
+from tensorflow.keras.callbacks import EarlyStopping
 
 callbacks = [
     EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
-    ModelCheckpoint('best_pinn_model.keras', monitor='val_loss', save_best_only=True)
 ]
 
 
@@ -174,13 +165,14 @@ history = pinn_model.fit(
 )
 
 
-# Replace the existing model with the loaded model
-pinn_model = tf.keras.models.load_model('best_pinn_model.keras')
+# Restored in memory by EarlyStopping. Standalone network outputs are scaled
+# logits and cannot be interpreted as kW without the scalers and decoder.
 
 
 
 test_predictions_scaled = pinn_model.predict(X_test_scaled)
-test_predictions = target_scaler.inverse_transform(test_predictions_scaled)
+test_predictions = np.asarray(checks.prediction_kw(
+    X_test, target_scaler.inverse_transform(test_predictions_scaled)))
 test_predictions = pd.DataFrame(test_predictions, columns=['Electricity Output (kW)', 'Heat Output (kW)'])
 test_predictions.reset_index(drop=True, inplace=True)
 y_test_inv = y_test.reset_index(drop=True)

@@ -17,6 +17,12 @@ from scipy import integrate
 import pandas as pd
 import numpy as np
 
+import gd_hc_checks as checks
+
+# New research run. Never overwrite historical CSV files or legacy weights.
+tf.keras.utils.set_random_seed(42)
+np.random.seed(42)
+
 # Generate depth values from 0 to 5000 m at 100 m intervals
 depth = np.arange(0, 5001, 100)
 
@@ -38,7 +44,7 @@ geothermal_data_extended = pd.DataFrame({
 })
 
 # Save to CSV
-geothermal_data_extended.to_csv('geothermal_data_extended.csv', index=False)
+geothermal_data_extended.to_csv('parallel_T_geothermal_data_extended.csv', index=False)
 
 
 
@@ -50,9 +56,11 @@ flow_rate = 50 + np.random.normal(0, 5, size=time.shape)  # kg/s
 inlet_temp = 140 + np.random.normal(0, 5, size=time.shape)  # °C
 outlet_temp = 70 + np.random.normal(0, 5, size=time.shape)  # °C
 
-# Simulate outputs with added noise
-electricity_output = 5000 + 100 * np.sin(2 * np.pi * time / 8760) + np.random.normal(0, 200, size=time.shape)  # kW
-heat_output = 3500 + 100 * np.cos(2 * np.pi * time / 8760) + np.random.normal(0, 150, size=time.shape)  # kW
+# Synthetic parallel CHP, with electricity before auxiliaries.
+electricity_output, heat_output = zip(*(
+    checks.synthetic_pair(i, m, hot, cold, 0)
+    for i, m, hot, cold in zip(time, flow_rate, inlet_temp, outlet_temp)
+))
 
 # Create the DataFrame
 operational_data_extended = pd.DataFrame({
@@ -65,14 +73,14 @@ operational_data_extended = pd.DataFrame({
 })
 
 # Save to CSV
-operational_data_extended.to_csv('operational_data_extended.csv', index=False)
+operational_data_extended.to_csv('parallel_T_operational_data_extended.csv', index=False)
 
 
 
 
 # Load the extended datasets
-geothermal_data = pd.read_csv('geothermal_data_extended.csv')
-operational_data = pd.read_csv('operational_data_extended.csv')
+geothermal_data = pd.read_csv('parallel_T_geothermal_data_extended.csv')
+operational_data = pd.read_csv('parallel_T_operational_data_extended.csv')
 
 
 import pandas as pd
@@ -102,7 +110,7 @@ data = {
 }
 
 economic_data_extended = pd.DataFrame(data)
-economic_data_extended.to_csv('economic_data_extended.csv', index=False)
+economic_data_extended.to_csv('parallel_T_economic_data_extended.csv', index=False)
 
 
 
@@ -119,19 +127,17 @@ data = {
 }
 
 environmental_data_extended = pd.DataFrame(data)
-environmental_data_extended.to_csv('environmental_data_extended.csv', index=False)
+environmental_data_extended.to_csv('parallel_T_environmental_data_extended.csv', index=False)
 
 
 
 import pandas as pd
 
 # Load the extended datasets
-economic_data = pd.read_csv('economic_data_extended.csv')
-environmental_data = pd.read_csv('environmental_data_extended.csv')
+economic_data = pd.read_csv('parallel_T_economic_data_extended.csv')
+environmental_data = pd.read_csv('parallel_T_environmental_data_extended.csv')
 
 
-
-from sklearn.model_selection import train_test_split
 
 
 # Include 'Time (hours)' in features for splitting
@@ -144,17 +150,11 @@ X = features[['Flow Rate (kg/s)', 'Inlet Temp (°C)', 'Outlet Temp (°C)']]
 
 
 
-from sklearn.model_selection import train_test_split
-
-# First split off the test set
-X_temp, X_test, y_temp, y_test, time_temp, time_test = train_test_split(
-    X, targets, time, test_size=0.15, random_state=42)
-
-# Then split the remaining data into training and validation sets
-X_train, X_val, y_train, y_val, time_train, time_val = train_test_split(
-    X_temp, y_temp, time_temp, test_size=0.1765, random_state=42)  # 0.1765 * 0.85 ≈ 0.15
-
-
+# Keep all observations at the same calendar hour in a single split.
+idx_train, idx_val, idx_test = checks.seasonal_folds(time)
+X_train, y_train, time_train = X.iloc[idx_train], targets.iloc[idx_train], time.iloc[idx_train]
+X_val, y_val, time_val = X.iloc[idx_val], targets.iloc[idx_val], time.iloc[idx_val]
+X_test, y_test, time_test = X.iloc[idx_test], targets.iloc[idx_test], time.iloc[idx_test]
 
 print(f'Training set size: {X_train.shape[0]} samples')
 print(f'Validation set size: {X_val.shape[0]} samples')
@@ -170,13 +170,13 @@ target_scaler = MinMaxScaler()
 
 # Fit the scalers on training data
 X_train_scaled = feature_scaler.fit_transform(X_train)
-y_train_scaled = target_scaler.fit_transform(y_train)
+y_train_scaled = target_scaler.fit_transform(checks.training_pairs(X_train, y_train))
 
 # Transform validation and test data
 X_val_scaled = feature_scaler.transform(X_val)
-y_val_scaled = target_scaler.transform(y_val)
+y_val_scaled = target_scaler.transform(checks.training_pairs(X_val, y_val))
 X_test_scaled = feature_scaler.transform(X_test)
-y_test_scaled = target_scaler.transform(y_test)
+y_test_scaled = target_scaler.transform(checks.training_pairs(X_test, y_test))
 
 # Convert scaled data to float32
 X_train_scaled = X_train_scaled.astype('float32')
@@ -218,6 +218,7 @@ val_loss_history = []
 
 # Early stopping parameters
 best_val_loss = np.inf
+best_weights = None
 patience = 10
 patience_counter = 0
 
@@ -252,8 +253,7 @@ for epoch in range(epochs):
     if val_loss < best_val_loss:
         best_val_loss = val_loss
         patience_counter = 0
-        # Save the best model weights with correct filename
-        pinn_model.save_weights('best_pinn_model.weights.h5')
+        best_weights = pinn_model.get_weights()
     else:
         patience_counter += 1
         if patience_counter >= patience:
@@ -266,10 +266,10 @@ for epoch in range(epochs):
 
 
 
-# Load the best model weights
-pinn_model.load_weights('best_pinn_model.weights.h5')
-
-pinn_model.save('best_pinn_model.keras')
+# These outputs are scaled logits. A standalone model would not predict kW.
+if best_weights is None:
+    raise ValueError('No usable validation checkpoint')
+pinn_model.set_weights(best_weights)
 
 
 import tensorflow as tf
@@ -279,7 +279,8 @@ print(tf.__version__)
 
 # Inverse transform predictions and true values
 test_predictions_scaled = pinn_model.predict(X_test_scaled)
-test_predictions = target_scaler.inverse_transform(test_predictions_scaled)
+test_predictions = np.asarray(checks.prediction_kw(
+    X_test, target_scaler.inverse_transform(test_predictions_scaled)))
 test_predictions = pd.DataFrame(test_predictions, columns=['Electricity Output (kW)', 'Heat Output (kW)'])
 test_predictions = test_predictions.reset_index(drop=True)
 
@@ -448,9 +449,11 @@ flow_rate_val = 55 + np.random.normal(0, 5, size=time_val.shape)  # kg/s
 inlet_temp_val = 145 + np.random.normal(0, 5, size=time_val.shape)  # °C
 outlet_temp_val = 75 + np.random.normal(0, 5, size=time_val.shape)  # °C
 
-# Simulate outputs with added noise
-electricity_output_val = 5200 + 100 * np.sin(2 * np.pi * time_val / 8760) + np.random.normal(0, 200, size=time_val.shape)  # kW
-heat_output_val = 3600 + 100 * np.cos(2 * np.pi * time_val / 8760) + np.random.normal(0, 150, size=time_val.shape)  # kW
+# Synthetic stress year. Calendar phases overlap the training set.
+electricity_output_val, heat_output_val = zip(*(
+    checks.synthetic_pair(i, m, hot, cold, 1)
+    for i, m, hot, cold in zip(time_val, flow_rate_val, inlet_temp_val, outlet_temp_val)
+))
 
 # Create the DataFrame
 operational_data_validation = pd.DataFrame({
@@ -463,12 +466,12 @@ operational_data_validation = pd.DataFrame({
 })
 
 # Save to CSV
-operational_data_validation.to_csv('operational_data_validation.csv', index=False)
+operational_data_validation.to_csv('parallel_T_operational_data_validation.csv', index=False)
 
 
 
 # Load the new validation data
-operational_data_val = pd.read_csv('operational_data_validation.csv')
+operational_data_val = pd.read_csv('parallel_T_operational_data_validation.csv')
 
 # Features and targets
 X_new_val = operational_data_val[['Flow Rate (kg/s)', 'Inlet Temp (°C)', 'Outlet Temp (°C)']]
@@ -476,11 +479,12 @@ y_new_val = operational_data_val[['Electricity Output (kW)', 'Heat Output (kW)']
 
 # Scale using the same scaler fitted on training data
 X_new_val_scaled = feature_scaler.transform(X_new_val)
-y_new_val_scaled = target_scaler.transform(y_new_val)
+y_new_val_scaled = target_scaler.transform(checks.training_pairs(X_new_val, y_new_val))
 
 # Make predictions
 new_val_predictions_scaled = pinn_model.predict(X_new_val_scaled)
-new_val_predictions = target_scaler.inverse_transform(new_val_predictions_scaled)
+new_val_predictions = np.asarray(checks.prediction_kw(
+    X_new_val, target_scaler.inverse_transform(new_val_predictions_scaled)))
 y_new_val_inv = y_new_val.values  # Original values
 
 # Evaluate performance
@@ -490,10 +494,10 @@ rmse_electricity_new_val = np.sqrt(mean_squared_error(y_new_val_inv[:,0], new_va
 mae_heat_new_val = mean_absolute_error(y_new_val_inv[:,1], new_val_predictions[:,1])
 rmse_heat_new_val = np.sqrt(mean_squared_error(y_new_val_inv[:,1], new_val_predictions[:,1]))
 
-print(f'New Validation Set - Electricity Output MAE: {mae_electricity_new_val:.2f} kW')
-print(f'New Validation Set - Electricity Output RMSE: {rmse_electricity_new_val:.2f} kW')
-print(f'New Validation Set - Heat Output MAE: {mae_heat_new_val:.2f} kW')
-print(f'New Validation Set - Heat Output RMSE: {rmse_heat_new_val:.2f} kW')
+print(f'Synthetic stress year - Electricity Output MAE: {mae_electricity_new_val:.2f} kW')
+print(f'Synthetic stress year - Electricity Output RMSE: {rmse_electricity_new_val:.2f} kW')
+print(f'Synthetic stress year - Heat Output MAE: {mae_heat_new_val:.2f} kW')
+print(f'Synthetic stress year - Heat Output RMSE: {rmse_heat_new_val:.2f} kW')
 
 
 
@@ -503,7 +507,7 @@ plt.figure(figsize=(8,6))
 plt.scatter(y_new_val_inv[:,0], new_val_predictions[:,0], alpha=0.5)
 plt.xlabel('True Electricity Output (kW)')
 plt.ylabel('Predicted Electricity Output (kW)')
-plt.title('New Validation Set: Predicted vs. True Electricity Output')
+plt.title('Synthetic stress year: Predicted vs. True Electricity Output')
 plt.plot([y_new_val_inv[:,0].min(), y_new_val_inv[:,0].max()],
          [y_new_val_inv[:,0].min(), y_new_val_inv[:,0].max()],
          'r--')
@@ -515,7 +519,7 @@ plt.figure(figsize=(8,6))
 plt.scatter(y_new_val_inv[:,1], new_val_predictions[:,1], alpha=0.5)
 plt.xlabel('True Heat Output (kW)')
 plt.ylabel('Predicted Heat Output (kW)')
-plt.title('New Validation Set: Predicted vs. True Heat Output')
+plt.title('Synthetic stress year: Predicted vs. True Heat Output')
 plt.plot([y_new_val_inv[:,1].min(), y_new_val_inv[:,1].max()],
          [y_new_val_inv[:,1].min(), y_new_val_inv[:,1].max()],
          'r--')
@@ -535,18 +539,7 @@ plt.grid(True)
 plt.show()
 
 
-# Load the best model weights
-pinn_model.load_weights('best_pinn_model.weights.h5')
-
-# Evaluate on test set
-test_predictions_scaled = pinn_model.predict(X_test_scaled)
-test_predictions = target_scaler.inverse_transform(test_predictions_scaled)
-test_predictions = pd.DataFrame(test_predictions, columns=['Electricity Output (kW)', 'Heat Output (kW)'])
-test_predictions.reset_index(drop=True, inplace=True)
-y_test_inv = y_test.reset_index(drop=True)
-
-
-
+# Reuse the decoded test predictions for the remaining plots.
 # Electricity Output
 plt.figure(figsize=(8,6))
 plt.scatter(y_test_inv['Electricity Output (kW)'], test_predictions['Electricity Output (kW)'], alpha=0.5)
@@ -633,22 +626,21 @@ variable_operational_cost = variable_operational_cost_rate * total_annual_revenu
 # Annual operational cost
 annual_operational_cost = total_fixed_costs + variable_operational_cost
 
-# Total lifetime costs
-total_lifetime_costs = capital_costs + (annual_operational_cost * project_lifetime)
-
-
-
-# Total electricity and heat outputs over project lifetime
-total_lifetime_electricity = operational_data['Electricity Output (kW)'].sum() * project_lifetime / (1000 * 8760)  # Convert kW to GWh
-total_lifetime_heat = operational_data['Heat Output (kW)'].sum() * project_lifetime / (1000 * 8760)  # Convert kW to GWh
-
-
-
-lcoe = total_lifetime_costs / (total_lifetime_electricity * 1e6)  # USD per kWh
-lcoh = total_lifetime_costs / (total_lifetime_heat * 1e6)  # USD per kWh
-
-print(f'Levelized Cost of Electricity (LCOE): ${lcoe:.4f} per kWh')
-print(f'Levelized Cost of Heat (LCOH): ${lcoh:.4f} per kWh')
+# Research scenario only. Replace both assumptions with engineering inputs.
+auxiliary_fraction = 0.10
+electric_cost_share = 0.65
+hours = operational_data[['Time (hours)', *checks.INPUTS, *checks.OUTPUTS]]
+analysis = checks.evaluate_chp(
+    ((*row, auxiliary_fraction * row[4])
+     for row in hours.itertuples(index=False, name=None)),
+    lifetime=project_lifetime, rate=discount_rate, capex=capital_costs,
+    opex=annual_operational_cost, electric_cost_share=electric_cost_share,
+)
+lcoe = analysis['lcoe_usd_kwh']
+lcoh = analysis['lcoh_usd_kwh']
+print('Illustrative parallel CHP only. No model predictions used in valuation.')
+print(f'Allocated LCOE: ${lcoe:.4f} per net kWh')
+print(f'Allocated LCOH: ${lcoh:.4f} per delivered thermal kWh')
 
 
 
@@ -661,7 +653,7 @@ materials_used = {
     'Transportation': 1500,  # ton·km
     'Chemical Usage': 10000,  # kg
     'Waste Disposal': 5000,  # kg
-    'Operational Emissions': operational_data['Electricity Output (kW)'].sum() * project_lifetime / 1000  # MWh
+    'Operational Emissions': analysis['gross_kwh_y'] * project_lifetime  # factor per gross kWh
 }
 
 total_emissions = 0
@@ -678,10 +670,10 @@ print(f'Total GHG Emissions: {total_emissions:,.2f} kg CO2-eq')
 
 
 # Total electricity generated over project lifetime in kWh
-total_electricity_generated = operational_data['Electricity Output (kW)'].sum() * project_lifetime
-
+total_electricity_generated = analysis['gross_kwh_y'] * project_lifetime
 emissions_per_kwh = total_emissions / total_electricity_generated
-print(f'GHG Emissions per kWh: {emissions_per_kwh:.4f} kg CO2-eq/kWh')
+print(f'Unallocated inventory / gross electricity: {emissions_per_kwh:.4f} kg CO2-eq/kWh')
+print('Screening inventory only. Joint heat output has not been allocated emissions.')
 
 
 
@@ -710,6 +702,8 @@ plt.show()
 
 
 
+# Independent fixed-revenue illustration. Sales and credits are assumed annual
+# sums, not validated offtake revenues derived from gross or predicted kWh.
 import numpy_financial as npf
 
 # Initial investment
@@ -740,7 +734,7 @@ plt.show()
 
 # Net Present Value
 npv = npf.npv(discount_rate, cash_flows)
-print(f'Net Present Value (NPV): ${npv:,.2f}')
+print(f'Fixed-revenue example NPV: ${npv:,.2f}')
 
 # Internal Rate of Return
 irr = npf.irr(cash_flows)
